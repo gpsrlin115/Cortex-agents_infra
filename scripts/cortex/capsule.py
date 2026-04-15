@@ -1,46 +1,58 @@
 """
 AI 응답에 최적화된 코드 캡슐(Pivot + Skeleton)을 생성하는 모듈.
-하이브리드 검색(FTS + Graph Centrality) 및 토큰 예산 관리 기능을 포함합니다.
+하이브리드 검색(FTS + sqlite-vec + Graph-RAG) 및 토큰 예산 관리 기능을 포함합니다.
 """
 
-# 패키지 모듈 임포트
-from cortex.db import get_connection, search_nodes_fts, get_node_by_id
+from cortex.db import get_connection, search_nodes_fts
 from cortex.skeleton import get_node_skeleton
-from cortex.impact import get_impact_tree
 
 def generate_context_capsule(workspace_path, query, token_budget=6000, category=None):
-    """
-    하이브리드 검색 기반 Context Capsule 생성
-    - query: 검색어
-    - token_budget: 대략적인 토큰 한도 (글자 수 / 4 로 계산)
-    """
     conn = get_connection(workspace_path)
     
-    # 1. 하이브리드 검색 (FTS5 검색 결과)
-    results = search_nodes_fts(conn, query, category=category, limit=5)
-    if not results:
+    # 1. 하이브리드 검색 (벡터 검색 + FTS)
+    vec_rowids = []
+    try:
+        from cortex import vector_engine as ve
+        query_vec = ve.get_embeddings([query])[0]
+        vec_query = "SELECT rowid FROM vec_nodes WHERE embedding MATCH ? AND k = 10"
+        vec_rows = conn.execute(vec_query, (query_vec.tobytes(),)).fetchall()
+        vec_rowids = [r[0] for r in vec_rows]
+    except Exception as e:
+        import sys
+        sys.stderr.write(f"[capsule] vector search err: {e}\n")
+
+    fts_results = search_nodes_fts(conn, query, category=category, limit=5)
+    
+    results = {r["id"]: dict(r) for r in fts_results}
+    if vec_rowids:
+        ph = ",".join(["?"] * len(vec_rowids))
+        query_nodes = conn.execute(f"SELECT * FROM nodes WHERE rowid IN ({ph})").fetchall()
+        for r in query_nodes:
+            d = dict(r)
+            if category and d.get("category") != category: continue
+            results[d["id"]] = d
+        
+    pivots = list(results.values())[:3]
+    if not pivots:
         conn.close()
         return "No relevant context found."
-        
-    capsule_text = "=== CONTEXT CAPSULE (Cortex) ===\n\n"
+
+    capsule_text = "=== CONTEXT CAPSULE (Graph-RAG) ===\n\n"
     current_tokens = 0
     
-    # 2. 결과 랭킹 (FTS 결과에서 상위 노드들 처리)
-    # Pivot 노드: 검색 결과의 상위 3개까지는 전문을 포함 시도
-    pivots = results[:3]
-    
-    # 3. 캡슐 조립
+    try:
+        from cortex.graph_db import GraphDB
+        gdb = GraphDB(workspace_path)
+    except Exception:
+        gdb = None
+
     for node in pivots:
-        node_id = node["id"]
         fqn = node["fqn"]
         file_path = node["file_path"]
-        body = node.get("raw_body", "Code not available.")
+        body = node.get("raw_body") or "Code not available."
         
         node_header = f"--- PIVOT: {fqn} ({file_path}) ---\n"
-        
-        # 토큰 예산 체크
         if current_tokens + len(body) / 4 > token_budget * 0.7:
-             # 예산이 부족해지면 피벗 노드도 스켈레톤으로 전환
              body = get_node_skeleton(node, detail="standard")
              node_header = f"--- SUPPORTING (Budget Limit): {fqn} ({file_path}) ---\n"
         
@@ -48,36 +60,28 @@ def generate_context_capsule(workspace_path, query, token_budget=6000, category=
         capsule_text += content
         current_tokens += len(content) / 4
         
-        # 4. 연관 노드 (Supporting Nodes: Callers/Callees)
-        # 각 피벗 노드의 주변(1단계) 호출 관계 노드들은 스켈레톤만 추가
-        impact = get_impact_tree(conn, node_id, direction='both', max_depth=1)
-        supporting_nodes = impact["nodes"]
-        
-        sids_to_fetch = [sid for sid in supporting_nodes if sid != node_id]
-        node_map = {}
-        chunk_size = 900
-        for i in range(0, len(sids_to_fetch), chunk_size):
-            chunk = sids_to_fetch[i:i + chunk_size]
-            placeholders = ','.join(['?'] * len(chunk))
-            query = f"SELECT id, signature, raw_body FROM nodes WHERE id IN ({placeholders})"
-            rows = conn.execute(query, tuple(chunk)).fetchall()
-            for row in rows:
-                node_map[row['id']] = dict(row)
-        
-        for sid in sids_to_fetch:
-            if current_tokens > token_budget: break
-            
-            snode = supporting_nodes[sid]
-            sfqn = snode["fqn"]
-            sfile = snode["file_path"]
-            
-            # DB에서 미리 일괄 로드한 full_snode 정보 사용
-            full_snode = node_map.get(sid, snode)
-            skel = get_node_skeleton(full_snode, detail="minimal")
-            
-            s_content = f"  - Related: {sfqn} (Skeleton: {skel})\n"
-            capsule_text += s_content
-            current_tokens += len(s_content) / 4
+        if gdb:
+            try:
+                # Kuzu 1 Depth
+                while gdb.conn.has_active_transaction():
+                    pass # Ensure safe if needed, Kuzu auto commits usually
+                res = gdb.execute("MATCH (a {fqn: $fqn})-[:Calls]-(b) RETURN b.fqn AS fqn", {"fqn": fqn})
+                related_fqns = []
+                while res.has_next():
+                    related_fqns.append(res.get_next()[0])
+                
+                for sfqn in related_fqns:
+                    if current_tokens > token_budget: break
+                    snode = conn.execute("SELECT * FROM nodes WHERE fqn = ?", (sfqn,)).fetchone()
+                    if snode:
+                        snode = dict(snode)
+                        skel = get_node_skeleton(snode, detail="minimal")
+                        s_content = f"  - Related (Graph-RAG): {sfqn} (Skeleton: {skel})\n"
+                        capsule_text += s_content
+                        current_tokens += len(s_content) / 4
+            except Exception as e:
+                import sys
+                sys.stderr.write(f"[capsule] kuzu graph err: {e}\n")
 
     conn.close()
     capsule_text += "\n=== END OF CAPSULE ==="
